@@ -50,13 +50,28 @@ class G1Controller:
         self.nu = self.model.nu
         print(f"可控制的关节/执行器数量: {self.nu}")
         
-        # 打印所有执行器名称（前30个，G1 有29个自由度）
+        # 打印所有执行器名称（G1 通常有 29 个可控执行器）
         self.actuator_names = []
-        for i in range(min(self.nu, 35)):
+        for i in range(self.nu):
             name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, i)
-            if name:
-                self.actuator_names.append(name)
-                print(f"{i}: {name}")
+            if name is None:
+                name = f"actuator_{i}"
+            self.actuator_names.append(name)
+            print(f"{i}: {name}")
+
+        # MuJoCo 的 ctrl 索引是执行器索引，不一定等于 qpos[7+i]。
+        # 这里显式建立 actuator -> joint qpos/qvel 的映射，避免动作控制到错误关节。
+        self.actuator_joint_ids = self.model.actuator_trnid[:self.nu, 0].astype(int)
+        self.actuator_qposadr = np.array(
+            [self.model.jnt_qposadr[joint_id] for joint_id in self.actuator_joint_ids],
+            dtype=int,
+        )
+        self.actuator_qveladr = np.array(
+            [self.model.jnt_dofadr[joint_id] for joint_id in self.actuator_joint_ids],
+            dtype=int,
+        )
+        self.actuator_ctrllimited = self.model.actuator_ctrllimited[:self.nu].astype(bool)
+        self.actuator_ctrlrange = self.model.actuator_ctrlrange[:self.nu].copy()
         
         # ========== PD 增益设置 ==========
         # 初始化基础增益
@@ -110,6 +125,38 @@ class G1Controller:
                 print(f"  Geom {i}: {name}")
         print(f"总共 {len(geom_names)} 个 geom\n")
         return geom_names
+
+    def get_actuator_qpos(self):
+        """Return joint positions in actuator/control order."""
+        return self.data.qpos[self.actuator_qposadr].copy()
+
+    def get_actuator_qvel(self):
+        """Return joint velocities in actuator/control order."""
+        return self.data.qvel[self.actuator_qveladr].copy()
+
+    def set_actuator_qpos(self, actuator_qpos):
+        """Set actuated joint positions from values in actuator/control order."""
+        self.data.qpos[self.actuator_qposadr] = actuator_qpos
+
+    def apply_joint_actions(self, target_qpos=None):
+        """Send desired joint angles to MuJoCo position actuators."""
+        action = self.target_qpos if target_qpos is None else target_qpos
+        action = action.copy()
+        limited = self.actuator_ctrllimited
+        action[limited] = np.clip(
+            action[limited],
+            self.actuator_ctrlrange[limited, 0],
+            self.actuator_ctrlrange[limited, 1],
+        )
+        self.data.ctrl[:] = action
+        return action
+
+    def apply_pd_control(self, max_torque=100):
+        """Compatibility wrapper: G1 uses position actuators, so ctrl is target angle."""
+        current_qpos = self.get_actuator_qpos()
+        error = self.target_qpos - current_qpos
+        action = self.apply_joint_actions()
+        return error, action
     
     def find_joint_qpos_indices(self):
         """
@@ -152,13 +199,13 @@ class G1Controller:
             mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
             
             # 目标姿态 = 当前关节角度（不做任何修改）
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
             
             print("使用 keyframe 0 原始站姿作为目标")
             print(f"左膝角度: {self.target_qpos[10]:.3f} rad")
             print(f"右膝角度: {self.target_qpos[16]:.3f} rad")
         else:
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
     
     def set_standing_pose3(self):
         """设置 G1 站立姿势 - 重心前移版"""
@@ -166,10 +213,10 @@ class G1Controller:
         # 加载 keyframe 0 作为基础
         if self.model.nkey > 0:
             mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
             print("使用 keyframe 0 作为基础")
         else:
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
         
         # ========== 1. 膝关节微屈 ==========
         self.target_qpos[10] = 0.4   # left_knee
@@ -189,7 +236,7 @@ class G1Controller:
         self.target_qpos[17] = 0.1   # right_ankle
         
         # ========== 5. 同时更新实际状态 ==========
-        self.data.qpos[7:7+self.nu] = self.target_qpos.copy()
+        self.set_actuator_qpos(self.target_qpos)
         
         # 降低骨盆高度，降低重心
         self.data.qpos[2] = 0.65
@@ -219,10 +266,10 @@ class G1Controller:
         # 加载 keyframe 0 作为基础
         if self.model.nkey > 0:
             mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
             print("使用 keyframe 0 作为基础")
         else:
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
         
         # ========== 修正关节角度 ==========
         # 膝关节微屈（0.3弧度 ≈ 17度）
@@ -241,7 +288,7 @@ class G1Controller:
             self.target_qpos[idx] = 0.05
         
         # 同时更新实际状态
-        self.data.qpos[7:7+self.nu] = self.target_qpos.copy()
+        self.set_actuator_qpos(self.target_qpos)
         
         # 降低骨盆高度，降低重心
         self.data.qpos[2] = 0.75
@@ -271,7 +318,7 @@ class G1Controller:
             
             # 使用 keyframe 0（通常是站立姿势）
             mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
             print("\n使用 keyframe 0 作为站姿目标")
             
             # 验证脚的高度
@@ -289,7 +336,7 @@ class G1Controller:
         else:
             # 没有 keyframe，使用当前姿势
             print("模型无 keyframe，使用当前姿势")
-            self.target_qpos = self.data.qpos[7:7+self.nu].copy()
+            self.target_qpos = self.get_actuator_qpos()
         
         print(f"躯干高度: {self.data.qpos[2]:.3f}")
         # 假设你找到的膝关节索引是 13 和 19
@@ -301,8 +348,8 @@ class G1Controller:
     
     def pd_control(self):
         """执行 PD 控制"""
-        current_qpos = self.data.qpos[7:7+self.nu]
-        current_qvel = self.data.qvel[6:6+self.nu]
+        current_qpos = self.get_actuator_qpos()
+        current_qvel = self.get_actuator_qvel()
         error = self.target_qpos - current_qpos
         
         # 临时调试：打印前几个关节的误差
@@ -315,7 +362,7 @@ class G1Controller:
         
     
         #torque = self.kp * error - self.kd * current_qvel
-        self.data.ctrl[:] = np.clip(torque, -50, 50)
+        self.apply_joint_actions()
     
     def run6(self, duration=15.0):
         # 只调用一次 set_standing_pose，它会同时设置 data 和 target_qpos
@@ -324,11 +371,11 @@ class G1Controller:
         with mujoco.viewer.launch_passive(self.model, self.data) as viewer:
             while viewer.is_running() and self.data.time < duration:
                 # PD 控制
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -50, 50)  # 小力矩起步
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -339,7 +386,7 @@ class G1Controller:
         mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
         
         # 保存初始关节角度
-        start_qpos = self.data.qpos[7:7+self.nu].copy()
+        start_qpos = self.get_actuator_qpos()
         
         # ========== 阶段 1: 中间姿态（安全过渡） ==========
         # 不要一下子跳到 0.3，先跳到一个微小的角度
@@ -376,11 +423,11 @@ class G1Controller:
                     self.target_qpos = (1-t2) * mid_target + t2 * final_target
                 
                 # PD 控制（回调增益，避免用力过猛）
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -50, 50)  # 降低力矩上限
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -391,7 +438,7 @@ class G1Controller:
         mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
         
         # 2. 保存初始关节角度
-        start_qpos = self.data.qpos[7:7+self.nu].copy()
+        start_qpos = self.get_actuator_qpos()
         initial_height = self.data.qpos[2]
         print(f"初始躯干高度: {initial_height:.3f}m")
         
@@ -433,13 +480,11 @@ class G1Controller:
                     self.data.qpos[2] = final_pelvis_height
                 
                 # 6. PD 控制
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -100, 100)
-                
-                # 7. 步进仿真
+                self.apply_joint_actions()
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
                 time.sleep(self.model.opt.timestep)
@@ -483,11 +528,11 @@ class G1Controller:
                     pass
                 
                 # PD 控制
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -200, 200)
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -582,13 +627,11 @@ class G1Controller:
                         self.target_qpos[right_shoulder_idx] = -wave_angle  # 对侧同步
                 
                 # ========== PD 控制 ==========
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -100, 100)
-                
-                # 步进仿真
+                self.apply_joint_actions()
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
                 time.sleep(self.model.opt.timestep)
@@ -678,11 +721,11 @@ class G1Controller:
                             self.target_qpos[i] = 0.1 + 0.05 * np.sin(phase)
                 
                 # PD 控制
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -80, 80)
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -789,13 +832,13 @@ class G1Controller:
                             #    self.target_qpos[i] = 0.30
                 
                 # PD 控制
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
                 
                 
-                self.data.ctrl[:] = np.clip(torque, -120, 120)
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -868,11 +911,11 @@ class G1Controller:
                                 self.target_qpos[i] = 0.35
                 
                 # ========== PD 控制 ==========
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -80, 80)
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -950,11 +993,11 @@ class G1Controller:
                 self.kp = np.full(self.nu, adaptive_kp)
                 
                 # PD 控制
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -80, 80)  # 降低力矩上限
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
@@ -1030,13 +1073,11 @@ class G1Controller:
                 self.kp = np.full(self.nu, adaptive_kp)
                 
                 # ========== 4. PD 控制 ==========
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -100, 100)
-                
-                # 步进仿真
+                self.apply_joint_actions()
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()
                 time.sleep(self.model.opt.timestep)
@@ -1085,11 +1126,11 @@ class G1Controller:
                         print(f"时间: {self.data.time:.2f}s | 重心转移: {transfer_angle:.3f} rad | 质心X: {com[0]:.3f}m")
                 
                 # ========== PD 控制（降低 KP 以适应动作） ==========
-                current_qpos = self.data.qpos[7:7+self.nu]
-                current_qvel = self.data.qvel[6:6+self.nu]
+                current_qpos = self.get_actuator_qpos()
+                current_qvel = self.get_actuator_qvel()
                 error = self.target_qpos - current_qpos
                 torque = self.kp * error - self.kd * current_qvel
-                self.data.ctrl[:] = np.clip(torque, -100, 100)
+                self.apply_joint_actions()
                 
                 mujoco.mj_step(self.model, self.data)
                 viewer.sync()

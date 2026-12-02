@@ -7,6 +7,7 @@ import mujoco
 import mujoco.viewer
 import os
 import sys
+import time
 
 def find_g1_model():
     """查找 G1 模型文件"""
@@ -68,5 +69,4 @@ def main():
             time.sleep(model.opt.timestep)
 
 if __name__ == "__main__":
-    import time
     main()
