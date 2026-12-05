@@ -1,1 +1,6 @@
-humanoid_standup2 is finally result, but standup1 is a successful version without performance optimization
+1. humanoid_standup is a inital version , G1 standup, but can not walking
+
+2. humanoid_standup1 is a previous version for wakling , also failure, can not standup for a while, not mentioned walking
+
+3. humanoid_standup2 is finally result, but without model control, only with IK method, can not keep G1 stand and walking. This version want to make G1 marching in place, failure
+
